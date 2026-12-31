@@ -48,7 +48,7 @@ def run():
     df.to_csv("data/features.csv")
     trainable = df.dropna(subset=[f"target_{m}" for m in METRICS])
     print(f"Rows: {len(df)}, columns: {df.shape[1]}")
-    print(f"Training ke liye rows: {len(trainable)}")
+    print(f"Training rows: {len(trainable)}")
 
 
 if __name__ == "__main__":

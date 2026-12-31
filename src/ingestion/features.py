@@ -1,4 +1,4 @@
-"""history.csv se missing values bharna, features aur 24h aage ke targets banana."""
+
 import numpy as np
 import pandas as pd
 
@@ -7,13 +7,12 @@ HORIZON = 24
 
 
 def impute(df):
-    """1) har ghante ki row  2) 3 ghante tak forward-fill  3) pichle din ka same hour.
-    Sirf purani values use hoti hain, taake future ka data leak na ho."""
+   
     df = df.set_index("timestamp").sort_index()
     df = df[~df.index.duplicated(keep="last")].asfreq("h")
     cols = df.select_dtypes("number").columns
     df[cols] = df[cols].ffill(limit=3)
-    for _ in range(7):  # lamba gap ho to 7 din tak peeche dekho
+    for _ in range(7):  
         df[cols] = df[cols].fillna(df[cols].shift(24))
     df["city"] = df["city"].ffill()
     return df
@@ -45,7 +44,7 @@ def add_targets(df):
 def run():
     df = pd.read_csv("data/history.csv", parse_dates=["timestamp"])
     df = add_targets(add_features(impute(df)))
-    df = df.iloc[24:]  # pehle 24 ghanton ke lag nahi hote
+    df = df.iloc[24:]  
     df.to_csv("data/features.csv")
     trainable = df.dropna(subset=[f"target_{m}" for m in METRICS])
     print(f"Rows: {len(df)}, columns: {df.shape[1]}")

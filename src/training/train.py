@@ -2,7 +2,6 @@
 import os
 import warnings
 
-import joblib
 import numpy as np
 import pandas as pd
 import torch
@@ -13,6 +12,8 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 from torch import nn
+
+import store
 
 warnings.filterwarnings("ignore")
 
@@ -33,15 +34,20 @@ def scores(y, pred):
     }
 
 
-def sarimax_forecast(series, train_end):
-    # fit on the training period only, then filter the full series with the same parameters
-    spec = dict(order=ORDER, seasonal_order=SEASONAL_ORDER)
-    fitted = SARIMAX(series[:train_end], **spec).fit(disp=False, maxiter=50)
-    full = SARIMAX(series, **spec).filter(fitted.params)
+def sarimax_predict(series, params, order=ORDER, seasonal_order=SEASONAL_ORDER):
+    # filter the full series with fixed parameters
+    full = SARIMAX(series, order=order, seasonal_order=seasonal_order).filter(params)
     # 24-step-ahead forecast from every hour, using only data up to that hour
     ahead = np.linalg.matrix_power(full.model.ssm["transition"], HORIZON)
     pred = full.model.ssm["design"] @ ahead @ full.filtered_state
-    return np.ravel(pred), np.asarray(fitted.params)
+    return np.ravel(pred)
+
+
+def sarimax_forecast(series, train_end):
+    # fit on the training period only
+    model = SARIMAX(series[:train_end], order=ORDER, seasonal_order=SEASONAL_ORDER)
+    params = np.asarray(model.fit(disp=False, maxiter=50).params)
+    return sarimax_predict(series, params), params
 
 
 class LSTMNet(nn.Module):
@@ -54,12 +60,44 @@ class LSTMNet(nn.Module):
         return self.out(self.lstm(x)[0][:, -1])
 
 
-def lstm_forecast(df, train_end, val_start, val_end):
-    # one network predicts the 24-hour change for all six metrics
-    torch.manual_seed(42)
+def lstm_inputs(df):
     inputs = df[METRICS].copy()
     inputs["hour_sin"] = np.sin(2 * np.pi * df["hour"] / 24)
     inputs["hour_cos"] = np.cos(2 * np.pi * df["hour"] / 24)
+    return inputs
+
+
+def lstm_predict(df, saved):
+    # rebuild a trained network and predict every hour that has enough history
+    net = LSTMNet(len(saved["inputs"]), len(METRICS))
+    net.load_state_dict(saved["state"])
+    net.eval()
+    x = lstm_inputs(df)[saved["inputs"]].to_numpy(dtype="float32")
+    xs = torch.tensor((x - saved["x_mean"]) / saved["x_std"])
+    seq = saved["seq_len"]
+    ends = np.arange(seq - 1, len(df))
+    windows = torch.stack([xs[i - seq + 1:i + 1] for i in ends])
+    pred = np.full((len(df), len(METRICS)), np.nan, dtype="float32")
+    with torch.no_grad():
+        change = net(windows).numpy() * saved["y_std"] + saved["y_mean"]
+    pred[ends] = change + df[METRICS].to_numpy(dtype="float32")[ends]
+    return pred
+
+
+def predict(saved, df, metric):
+    # predictions of any stored model, used to re-score the current one
+    if saved["name"] == "sarimax":
+        return sarimax_predict(df[metric].to_numpy(), saved["params"],
+                               saved["order"], saved["seasonal_order"])
+    if saved["name"] == "lstm":
+        return lstm_predict(df, saved)[:, METRICS.index(metric)]
+    return saved["model"].predict(df[saved["features"]])
+
+
+def lstm_forecast(df, train_end, val_start, val_end):
+    # one network predicts the 24-hour change for all six metrics
+    torch.manual_seed(42)
+    inputs = lstm_inputs(df)
     x = inputs.to_numpy(dtype="float32")
     now = df[METRICS].to_numpy(dtype="float32")
     change = df[[f"target_{m}" for m in METRICS]].to_numpy(dtype="float32") - now
@@ -103,20 +141,16 @@ def lstm_forecast(df, train_end, val_start, val_end):
             if waited == 4:  # early stopping
                 break
 
-    net.load_state_dict(best_state)
-    net.eval()
-    pred = np.full((len(df), len(METRICS)), np.nan, dtype="float32")
-    ends = np.arange(SEQ_LEN - 1, len(df))
-    with torch.no_grad():
-        pred[ends] = net(batch(ends)).numpy() * y_std + y_mean + now[ends]
     saved = {"state": best_state, "x_mean": x_mean, "x_std": x_std,
              "y_mean": y_mean, "y_std": y_std, "seq_len": SEQ_LEN,
              "inputs": list(inputs.columns)}
-    return pred, saved
+    return lstm_predict(df, saved), saved
 
 
 def run():
-    df = pd.read_csv("data/features.csv").dropna().reset_index(drop=True)
+    project = store.connect()
+    registry = project.get_model_registry()
+    df = store.load_features(project).dropna().reset_index(drop=True)
     targets = [f"target_{m}" for m in METRICS]
     # only numeric columns are used as features
     features = [c for c in df.select_dtypes("number").columns if c not in targets]
@@ -162,7 +196,13 @@ def run():
 
         # pick the best model on validation data; test data is only for reporting
         best = min(saved, key=val_rmse.get)
-        joblib.dump({"name": best, **saved[best]}, f"models/{m}.joblib")
+        # compare with the current registry model on the same validation rows
+        current = store.load_current(registry, m)
+        current_rmse = None
+        if current is not None:
+            current_rmse = scores(val[y], predict(current, df, m)[a:val_end])["RMSE"]
+        store.keep_best(registry, m, {"name": best, **saved[best]}, val_rmse[best],
+                        scores(test[y], preds[best][b:])["RMSE"], current_rmse, current)
         note = "" if val_rmse[best] < val_rmse["naive"] else " (not better than naive)"
         summary.append(f"{m}: best = {best}{note}")
 

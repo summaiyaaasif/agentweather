@@ -1,7 +1,6 @@
 """Forecast rain probability and wind direction 24 hours ahead."""
 import os
 
-import joblib
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
@@ -9,6 +8,8 @@ from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+
+import store
 
 HORIZON = 24
 GAP = 24
@@ -36,20 +37,37 @@ def direction_scores(true_deg, parts):
             "R2": r2_score(to_parts(true_deg), parts)}
 
 
-def evaluate(metric, models, preds, y, scorer, a, val_end, b, features, results):
+def predict(model, x, metric):
+    if metric == "rain_probability":
+        return model.predict_proba(x)[:, 1]
+    return model.predict(x)
+
+
+def evaluate(metric, models, preds, y, scorer, a, val_end, b, df, features, results,
+             registry):
     val = {n: scorer(y[a:val_end], p[a:val_end])["RMSE"] for n, p in preds.items()}
     for name, p in preds.items():
         results.append({"metric": metric, "model": name, **scorer(y[b:], p[b:])})
     # choose on validation data, report on test data
     best = min(models, key=val.get)
-    joblib.dump({"name": best, "model": models[best], "features": features},
-                f"models/{metric}.joblib")
     note = "" if val[best] < val["naive"] else " (not better than naive)"
     print(f"{metric}: best = {best}{note}")
 
+    # compare with the current registry model on the same validation rows
+    current = store.load_current(registry, metric)
+    current_rmse = None
+    if current is not None:
+        old = predict(current["model"], df[current["features"]], metric)
+        current_rmse = scorer(y[a:val_end], old[a:val_end])["RMSE"]
+    saved = {"name": best, "model": models[best], "features": features}
+    store.keep_best(registry, metric, saved, val[best],
+                    scorer(y[b:], preds[best][b:])["RMSE"], current_rmse, current)
+
 
 def run():
-    df = pd.read_csv("data/features.csv")
+    project = store.connect()
+    registry = project.get_model_registry()
+    df = store.load_features(project)
     df["future_precip"] = df["precip"].shift(-HORIZON)
     df["future_dir"] = df["wind_dir"].shift(-HORIZON)
     df = df.dropna().reset_index(drop=True)
@@ -76,10 +94,10 @@ def run():
     preds = {}
     for name, model in models.items():
         model.fit(x_train, rain[:train_end])
-        preds[name] = model.predict_proba(x)[:, 1]
+        preds[name] = predict(model, x, "rain_probability")
     preds["naive"] = (df["precip"] >= RAIN_MM).astype(float).to_numpy()
     evaluate("rain_probability", models, preds, rain, rain_scores,
-             a, val_end, b, features, results)
+             a, val_end, b, df, features, results, registry)
 
     # wind direction, predicted as sine and cosine because angles wrap around
     direction = df["future_dir"].to_numpy()
@@ -95,7 +113,7 @@ def run():
         preds[name] = model.predict(x)
     preds["naive"] = to_parts(df["wind_dir"].to_numpy())
     evaluate("wind_dir", models, preds, direction, direction_scores,
-             a, val_end, b, features, results)
+             a, val_end, b, df, features, results, registry)
 
     table = pd.DataFrame(results)
     table.to_csv("models/results_extra.csv", index=False)

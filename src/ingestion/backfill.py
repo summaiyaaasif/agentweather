@@ -1,4 +1,4 @@
-"""Pichle 1 saal ka hourly data (Open-Meteo, free) data/history.csv mein."""
+
 import os
 from datetime import datetime, timedelta, timezone
 

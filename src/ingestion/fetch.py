@@ -57,7 +57,7 @@ def fetch_aqicn():
    
     geo = d.get("city", {}).get("geo")
     if not geo or distance_km(LAT, LON, float(geo[0]), float(geo[1])) > MAX_KM:
-        raise RuntimeError(f"station {CITY} se door hai, skip: {d.get('city', {}).get('name')}")
+        raise RuntimeError(f"station is too far from Karachi, skipping: {d.get('city', {}).get('name')}")
     seen = datetime.fromisoformat(d["time"]["iso"])
     if datetime.now(timezone.utc) - seen > timedelta(hours=MAX_AGE_HOURS):
         raise RuntimeError(f"station ka data purana hai, skip: {d['time']['s']}")

@@ -6,7 +6,7 @@ import pandas as pd
 import requests
 from dotenv import load_dotenv
 
-# utf-8-sig: PowerShell se bani .env file ke shuru mein BOM ho to bhi parh le
+
 load_dotenv(encoding="utf-8-sig")
 
 CITY = "Karachi"
@@ -24,7 +24,7 @@ def distance_km(lat1, lon1, lat2, lon2):
 
 def get_json(url, params):
     r = requests.get(url, params=params, timeout=TIMEOUT)
-    # raise_for_status() URL (key ke saath) print karta hai, is liye sirf code dikhate hain
+   
     if not r.ok:
         raise RuntimeError(f"HTTP {r.status_code}")
     return r.json()
@@ -54,7 +54,7 @@ def fetch_aqicn():
     if r.get("status") != "ok":
         raise RuntimeError(f"AQICN error: {r.get('data')}")
     d = r["data"]
-    # AQICN kabhi door ka station de deta hai (jaise Delhi), aur purana data bhi
+   
     geo = d.get("city", {}).get("geo")
     if not geo or distance_km(LAT, LON, float(geo[0]), float(geo[1])) > MAX_KM:
         raise RuntimeError(f"station {CITY} se door hai, skip: {d.get('city', {}).get('name')}")
@@ -63,7 +63,7 @@ def fetch_aqicn():
         raise RuntimeError(f"station ka data purana hai, skip: {d['time']['s']}")
     iaqi = d.get("iaqi", {})
     aqi = d.get("aqi")
-    # pm25/pm10 yahan AQI sub-index hain, ug/m3 nahi, is liye alag naam
+    
     return {
         "aqicn_aqi": float(aqi) if isinstance(aqi, (int, float)) else None,
         "aqicn_pm25_index": iaqi.get("pm25", {}).get("v"),
@@ -100,7 +100,7 @@ def fetch_openmeteo_air():
 
 
 def safe_fetch(fn):
-    """API down ho to crash nahi, khali dict (baad mein imputation handle karegi)."""
+    
     try:
         return fn()
     except requests.RequestException as e:
@@ -111,7 +111,7 @@ def safe_fetch(fn):
 
 
 def fuse(rec):
-    """Sources ko ek record mein milana: average ya source priority."""
+    
     def avg(*keys):
         vals = [rec[k] for k in keys if rec.get(k) is not None]
         return sum(vals) / len(vals) if vals else None
@@ -134,7 +134,7 @@ def fuse(rec):
     return rec
 
 
-# Har row mein same columns, chahe koi source fail ho
+
 COLUMNS = [
     "timestamp", "city",
     "ow_temp", "ow_humidity", "ow_wind_speed", "ow_wind_dir", "ow_precip",

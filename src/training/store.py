@@ -57,13 +57,16 @@ def run_job(project, name, script):
                              f"{os.path.basename(script)}")
         config["appName"] = name
         job = jobs.create_job(name, config)
-    execution = job.run(await_termination=True)
-    if not execution.success:
-        for path in execution.download_logs():
+    try:
+        job.run(await_termination=True)
+    except Exception:
+        # show why it failed, so there is no need to open the website
+        latest = job.get_executions()[0]  # sorted newest first
+        for path in latest.download_logs():
             if path:
                 with open(path, encoding="utf-8", errors="replace") as log:
-                    print("".join(log.readlines()[-25:]))
-        raise RuntimeError(f"The job {name} failed, see the log above")
+                    print("".join(log.readlines()[-15:]))
+        raise
 
 
 def run_export(project):
@@ -83,6 +86,7 @@ def load_features(project):
     print(f"Read {len(df)} rows")
     # the store does not keep row order, and the split depends on time order
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    df = df.drop_duplicates("timestamp", keep="last")
     return df.sort_values("timestamp").reset_index(drop=True)
 
 

@@ -1,5 +1,6 @@
 """Forecast, Alert, Drift and Weather Report agents as nodes of one LangGraph graph."""
 import csv
+import json
 import os
 import shutil
 import subprocess
@@ -193,6 +194,15 @@ def alert_agent(state):
 
 
 def report_agent(state):
+    # written once a day, and again when a new kind of alert appears
+    today = pd.Timestamp.now(tz="Asia/Karachi").date().isoformat()
+    kinds = sorted(h.split(" (")[0] for h in state["hazards"])
+    memory = os.path.join("logs", "report_state.json")
+    if os.path.exists(memory):
+        with open(memory, encoding="utf-8") as f:
+            last = json.load(f)
+        if last["date"] == today and set(kinds) <= set(last["hazards"]):
+            return {"report": last["report"]}
     f = state["forecast"]
     facts = (f"AQI {f['aqi']}, temperature {f['temp']} C, precipitation {f['precip']} mm, "
              f"rain probability {round(f['rain_probability'] * 100)}%, humidity {f['humidity']}%, "
@@ -202,7 +212,11 @@ def report_agent(state):
               "This is a model forecast, not an observation. Use only these facts. "
               "Do not mention authorities, officials, quotes, events, clouds or the sky.")
     fallback = f"Karachi forecast for {local_time(state['forecast_time'])}: {facts}. {state['alert']}"
-    return {"report": ask_llm("weather_report", prompt, fallback)}
+    report = ask_llm("weather_report", prompt, fallback)
+    os.makedirs("logs", exist_ok=True)
+    with open(memory, "w", encoding="utf-8") as f:
+        json.dump({"date": today, "hazards": kinds, "report": report}, f)
+    return {"report": report}
 
 
 def build_graph():

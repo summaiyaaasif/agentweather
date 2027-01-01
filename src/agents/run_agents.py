@@ -1,4 +1,4 @@
-"""Forecast, Alert, Drift and Weather Report agents as nodes of one LangGraph graph."""
+﻿"""Forecast, Alert, Drift and Weather Report agents as nodes of one LangGraph graph."""
 import csv
 import json
 import os
@@ -221,7 +221,7 @@ def report_agent(state):
     if os.path.exists(memory):
         with open(memory, encoding="utf-8") as f:
             last = json.load(f)
-        if last["date"] == today and set(kinds) <= set(last["hazards"]):
+        if last["date"] == today and set(kinds) == set(last["hazards"]):
             return {"report": last["report"]}
     f = state["forecast"]
     facts = (f"AQI {f['aqi']}, temperature {f['temp']} C, precipitation {f['precip']} mm, "

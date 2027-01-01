@@ -106,6 +106,12 @@ def usual_error(registry, metric):
     return float(latest.training_metrics["val_rmse"])
 
 
+def model_scores(registry, metric):
+    latest = max(registry.get_models(PREFIX + metric), key=lambda m: m.version)
+    scores = {k: round(float(v), 3) for k, v in latest.training_metrics.items()}
+    return {"version": latest.version, **scores}
+
+
 def register(registry, metric, saved, val_rmse, test_rmse):
     with tempfile.TemporaryDirectory() as folder:
         joblib.dump(saved, os.path.join(folder, f"{metric}.joblib"), compress=3)

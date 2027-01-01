@@ -18,6 +18,10 @@ env:
 concurrency:
   group: agentweather
 
+# needed to publish the dashboard data to its own branch
+permissions:
+  contents: write
+
 jobs:
   hourly:
     runs-on: ubuntu-latest
@@ -42,3 +46,16 @@ jobs:
         run: python src/ingestion/pipeline.py
       - name: Agents
         run: python src/agents/run_agents.py
+      - name: Publish the dashboard data
+        if: ${{ !cancelled() && hashFiles('logs/snapshot.json') != '' }}
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          mkdir publish
+          cp logs/snapshot.json publish/
+          cd publish
+          git init -q
+          git checkout -q -b live-data
+          git add snapshot.json
+          git -c user.name=agentweather-bot -c user.email=bot@users.noreply.github.com commit -qm "Latest dashboard data"
+          git push -qf "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" live-data

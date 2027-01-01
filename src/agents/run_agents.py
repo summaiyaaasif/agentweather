@@ -49,6 +49,9 @@ class State(TypedDict, total=False):
     hazards: list
     alert: str
     report: str
+    hourly: dict
+    observed: dict
+    models: list
     drift: list
     retrain: bool
 
@@ -106,30 +109,40 @@ def forecast_agent(state):
     # targets of the newest rows are still unknown, so they are ignored here
     df = df.drop(columns=[c for c in df.columns if c.startswith("target_")])
     df = df.dropna().reset_index(drop=True)
-    forecast = {}
+    # predictions made from each of the last 24 hours cover each of the next 24 hours
+    hourly, models = {}, []
     for metric in train.METRICS:
         saved = store.load_current(registry, metric)
-        value = float(train.predict(saved, df, metric)[-1])
+        values = np.asarray(train.predict(saved, df, metric)[-train.HORIZON:], dtype="float64")
         if metric != "temp":
-            value = max(value, 0.0)
+            values = np.maximum(values, 0.0)
         if metric == "humidity":
-            value = min(value, 100.0)
-        forecast[metric] = round(value, 2)
+            values = np.minimum(values, 100.0)
+        hourly[metric] = values
+        models.append({"metric": metric, "model": saved["name"], **store.model_scores(registry, metric)})
     for metric in ["rain_probability", "wind_dir"]:
         saved = store.load_current(registry, metric)
-        pred = train_extra.predict(saved["model"], df[saved["features"]].tail(1), metric)
+        inputs = df[saved["features"]].tail(train.HORIZON)
+        pred = train_extra.predict(saved["model"], inputs, metric)
         if metric == "wind_dir":
-            value = np.rad2deg(np.arctan2(pred[0][0], pred[0][1])) % 360
-        else:
-            value = pred[0]
-        forecast[metric] = round(float(value), 2)
+            pred = np.rad2deg(np.arctan2(pred[:, 0], pred[:, 1])) % 360
+        hourly[metric] = np.asarray(pred, dtype="float64")
+        models.append({"metric": metric, "model": saved["name"], **store.model_scores(registry, metric)})
+    hourly = {m: [round(float(v), 2) for v in values] for m, values in hourly.items()}
+    times = df["timestamp"].tail(train.HORIZON) + pd.Timedelta(hours=train.HORIZON)
+    hourly["time"] = [t.isoformat() for t in times]
+    # the last value is the forecast exactly 24 hours after the newest data
+    forecast = {m: values[-1] for m, values in hourly.items() if m != "time"}
     data_time = df["timestamp"].iloc[-1]
     forecast_time = data_time + pd.Timedelta(hours=24)
     for metric, value in forecast.items():
         log("forecast_ledger", {"made_at": now(), "forecast_for": forecast_time.isoformat(),
                                 "metric": metric, "forecast": value})
+    recent = df.tail(72)
+    observed = {m: [round(float(v), 2) for v in recent[m]] for m in train.METRICS}
+    observed["time"] = [t.isoformat() for t in recent["timestamp"]]
     return {"data_time": data_time.isoformat(), "forecast_time": forecast_time.isoformat(),
-            "forecast": forecast}
+            "forecast": forecast, "hourly": hourly, "observed": observed, "models": models}
 
 
 def retrained_recently():
@@ -178,19 +191,26 @@ def drift_agent(state):
 
 
 def alert_agent(state):
-    hazards = [f"{text} ({metric} = {state['forecast'][metric]})"
-               for metric, rule, text in RULES if rule(state["forecast"][metric])]
+    hazards = []
+    for metric, rule, text in RULES:
+        hits = [(v, t) for v, t in zip(state["hourly"][metric], state["hourly"]["time"]) if rule(v)]
+        if hits:
+            # cold is worst at the lowest value, everything else at the highest
+            value, when = min(hits) if text == "Cold conditions" else max(hits)
+            hazards.append(f"{text} ({metric} = {value} on {local_time(when)})")
     if not hazards:
         return {"hazards": [], "alert": "No hazards forecast."}
     listed = "; ".join(hazards)
-    prompt = (f"Weather hazards forecast for Karachi on {local_time(state['forecast_time'])}: {listed}. "
+    prompt = (f"Weather hazards forecast for Karachi in the next 24 hours: {listed}. "
               "Write a short alert in plain English with three labelled parts: General public, "
               "Sensitive groups, Outdoor workers. Use only these facts.")
-    fallback = (f"Alert for {local_time(state['forecast_time'])}: {listed}.\n"
+    fallback = (f"Alert for the next 24 hours: {listed}.\n"
                 "General public: limit time outdoors and follow official advice.\n"
                 "Sensitive groups: stay indoors where possible.\n"
                 "Outdoor workers: take regular breaks, drink water and use protection.")
-    return {"hazards": hazards, "alert": ask_llm("alert", prompt, fallback)}
+    alert = ask_llm("alert", prompt, fallback)
+    log("alerts", {"time": now(), "hazards": listed, "alert": alert})
+    return {"hazards": hazards, "alert": alert}
 
 
 def report_agent(state):
@@ -233,6 +253,38 @@ def build_graph():
     return graph.compile()
 
 
+def recent_rows(name, count):
+    path = os.path.join("logs", f"{name}.csv")
+    if not os.path.exists(path):
+        return []
+    rows = pd.read_csv(path).fillna("").tail(count).iloc[::-1]
+    return rows.to_dict(orient="records")
+
+
+def write_snapshot(result):
+    # everything the dashboard shows, in one small file
+    calls = recent_rows("agent_calls", 500)
+    failures = recent_rows("failures", 20)
+    for row in failures:
+        row.pop("prompt", None)
+        row.pop("response", None)
+        row["status"] = str(row["status"])[:150]
+    snapshot = {key: result[key] for key in
+                ["data_time", "hourly", "observed", "models", "hazards", "alert", "report"]}
+    snapshot.update({
+        "made_at": now(), "drift_now": result["drift"],
+        "drift_events": recent_rows("drift_log", 50), "alerts": recent_rows("alerts", 20),
+        "failures": failures,
+        "llm": {"calls": len(calls),
+                "failed": sum(1 for c in calls if c["status"] != "ok"),
+                "average_latency_s": round(float(np.mean([c["latency_s"] for c in calls])), 2)
+                                     if calls else 0},
+    })
+    os.makedirs("logs", exist_ok=True)
+    with open(os.path.join("logs", "snapshot.json"), "w", encoding="utf-8") as f:
+        json.dump(snapshot, f)
+
+
 def upload_logs():
     project = store.connect()
     files = project.get_dataset_api()
@@ -249,6 +301,7 @@ def upload_logs():
 
 if __name__ == "__main__":
     result = build_graph().invoke({})
+    write_snapshot(result)
     print(f"\nData up to: {result['data_time']}\nForecast for: {result['forecast_time']}")
     for metric, value in result["forecast"].items():
         print(f"  {metric}: {value}")

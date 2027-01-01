@@ -11,20 +11,32 @@ import streamlit as st
 URL = "https://raw.githubusercontent.com/summaiyaaasif/agentweather/live-data/snapshot.json"
 REPORTS = Path(__file__).resolve().parent.parent / "reports"
 # name, unit, chart colour
-METRICS = {"aqi": ("Air quality", "AQI", "#7c6f9f"), "temp": ("Temperature", "°C", "#e0663a"),
-           "humidity": ("Humidity", "%", "#1f8a9c"), "precip": ("Precipitation", "mm", "#2f6fd0"),
-           "rain_probability": ("Rain chance", "%", "#4a8fe7"), "uv": ("UV index", "", "#d99a00"),
-           "wind_speed": ("Wind speed", "m/s", "#3d9970"), "wind_dir": ("Wind direction", "°", "#8a8f98")}
+METRICS = {"aqi": ("🌫️ Air quality", "AQI", "#7c6f9f"), "temp": ("🌡️ Temperature", "°C", "#e0663a"),
+           "humidity": ("💧 Humidity", "%", "#1f8a9c"), "precip": ("🌧️ Precipitation", "mm", "#2f6fd0"),
+           "rain_probability": ("☔ Rain chance", "%", "#4a8fe7"), "uv": ("☀️ UV index", "", "#d99a00"),
+           "wind_speed": ("🍃 Wind speed", "m/s", "#3d9970"), "wind_dir": ("🧭 Wind direction", "°", "#8a8f98")}
 LEVELS = [(50, "Good", "#2e9e5b"), (100, "Moderate", "#d9a400"),
           (150, "Unhealthy for sensitive groups", "#e8772e"), (200, "Unhealthy", "#d64541"),
           (300, "Very unhealthy", "#8e44ad"), (9999, "Hazardous", "#7b1e3a")]
 
 st.set_page_config(page_title="AgentWeather Karachi", page_icon="🌤️", layout="wide")
 st.markdown("""<style>
-.hero{background:linear-gradient(120deg,#0f4c75,#1b7f9e);color:#fff;border-radius:18px;padding:26px 30px}
-.hero h1{color:#fff;margin:0;padding:0;font-size:2rem}.hero p{margin:4px 0 0;opacity:.85}
-.strip{display:flex;gap:3px;margin:14px 0 4px;overflow-x:auto}
-.cell{flex:1;min-width:38px;text-align:center;color:#fff;border-radius:8px;padding:8px 0;font-size:.75rem}
+@import url('https://fonts.googleapis.com/css2?family=Fraunces:wght@600&family=Nunito:wght@400;700&display=swap');
+.stApp{background:linear-gradient(180deg,#dfe9ff 0,#f3e8fb 320px,#fff6f0 760px,#faf8ff 100%)}
+[data-testid="stHeader"]{background:transparent}
+html,body,.stApp p,.stApp label{font-family:'Nunito',sans-serif}
+.stApp h1,.stApp h2,.stApp h3{font-family:'Fraunces',serif;color:#332b5c}
+.hero{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:20px;
+background:linear-gradient(135deg,#5b6ee1,#9b6fd0 55%,#f2a08a);color:#fff;border-radius:32px;padding:32px 40px}
+.hero h1,.hero p{color:#fff;margin:0;padding:0}
+.big{font-family:'Fraunces',serif;font-size:4.5rem;line-height:1.1}
+.ring{width:160px;height:160px;border-radius:50%;display:grid;place-items:center}
+.ring div{width:132px;height:132px;border-radius:50%;background:#fff;color:#332b5c;display:grid;
+place-content:center;text-align:center}.ring b{font-size:2.4rem;font-family:'Fraunces',serif}
+[data-testid="stMetric"]{background:#ffffffc0;border:1px solid #fff;border-radius:22px;
+box-shadow:0 8px 24px #6a5acd1f}
+.strip{display:flex;gap:5px;margin:10px 0 4px;overflow-x:auto;padding-bottom:6px}
+.cell{flex:1;min-width:42px;text-align:center;color:#fff;border-radius:22px;padding:14px 0;font-size:.72rem}
 .cell b{display:block;font-size:1rem}
 </style>""", unsafe_allow_html=True)
 
@@ -55,10 +67,12 @@ def compass(degrees):
 def chart(series, metric, height=280):
     name, unit, colour = METRICS[metric]
     figure = go.Figure(go.Scatter(
-        x=series.index, y=series.values, mode="lines+markers", line=dict(color=colour, width=3),
+        x=series.index, y=series.values, mode="lines", fill="tozeroy",
+        line=dict(color=colour, width=3, shape="spline"),
         hovertemplate="%{x|%d %b, %I %p}<br>%{y:.1f} " + unit + "<extra></extra>"))
     figure.update_layout(title=f"{name} {unit}".strip(), height=height,
-                         margin=dict(l=10, r=10, t=45, b=10))
+                         margin=dict(l=10, r=10, t=45, b=10),
+                         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
     st.plotly_chart(figure, key=f"{metric}-{height}-{series.index[0]}")
 
 
@@ -84,11 +98,12 @@ now = observed.iloc[-1]
 newest = pd.Timestamp(data["data_time"]).tz_convert("Asia/Karachi")
 label, colour = level(now["aqi"])
 
-st.markdown(f"""<div class="hero"><h1>AgentWeather: Karachi</h1>
-<p>Latest reading {newest:%A %d %B, %I:%M %p} (Karachi time)</p>
-<p style="font-size:1.25rem">{now['temp']:.1f} °C, humidity {now['humidity']:.0f}%, AQI {now['aqi']:.0f}
-<span style="background:{colour};padding:2px 10px;border-radius:20px;font-size:.9rem">{label}</span></p>
-</div>""", unsafe_allow_html=True)
+st.markdown(f"""<div class="hero"><div><h1>Karachi</h1>
+<p>{newest:%A %d %B, %I:%M %p}</p><div class="big">{now['temp']:.0f}°C</div>
+<p>Humidity {now['humidity']:.0f}%, wind {now['wind_speed']:.1f} m/s</p></div>
+<div class="ring" style="background:conic-gradient({colour} {min(now['aqi'] / 300, 1):.0%},#ffffff70 0)">
+<div><b>{now['aqi']:.0f}</b>AQI</div></div>
+<p style="max-width:260px;font-size:1.2rem">Air right now: {label}</p></div>""", unsafe_allow_html=True)
 
 age = (pd.Timestamp.now(tz="UTC") - pd.Timestamp(data["data_time"])).total_seconds() / 3600
 if age > 6:

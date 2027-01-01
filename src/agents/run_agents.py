@@ -1,6 +1,8 @@
-"""Forecast, Alert and Weather Report agents as nodes of one LangGraph graph."""
+"""Forecast, Alert, Drift and Weather Report agents as nodes of one LangGraph graph."""
 import csv
 import os
+import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -11,13 +13,19 @@ import pandas as pd
 from groq import Groq
 from langgraph.graph import END, START, StateGraph
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "training"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+TRAINING = os.path.join(HERE, "..", "training")
+sys.path.insert(0, TRAINING)
 import store
 import train
 import train_extra
 
 # tried in order; if all fail, a fixed template is used instead
 MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+
+RECENT_HOURS = 168     # the last 7 days count as live data
+DATA_LIMIT = 1.0       # data drift: mean moved by more than 1 training standard deviation
+MODEL_LIMIT = 1.5      # model drift: recent error is 1.5 times the validation error
 
 # fixed hazard rules: metric, level that triggers, message
 RULES = [
@@ -40,6 +48,8 @@ class State(TypedDict, total=False):
     hazards: list
     alert: str
     report: str
+    drift: list
+    retrain: bool
 
 
 def log(name, row):
@@ -121,6 +131,51 @@ def forecast_agent(state):
             "forecast": forecast}
 
 
+def retrained_recently():
+    path = os.path.join("logs", "drift_log.csv")
+    if not os.path.exists(path):
+        return False
+    events = pd.read_csv(path)
+    started = events[events["action"] == "retraining started"]
+    if started.empty:
+        return False
+    age = pd.Timestamp.now(tz="UTC") - pd.to_datetime(started["time"], utc=True).max()
+    return age < pd.Timedelta(hours=24)
+
+
+def drift_agent(state):
+    project = store.connect()
+    registry = project.get_model_registry()
+    df = store.load_features(project)
+    df = df.drop(columns=[c for c in df.columns if c.startswith("target_")])
+    df = df.dropna().reset_index(drop=True)
+    # the same training period as train.py uses
+    training = df.iloc[:int(len(df) * 0.70) - train.GAP]
+    checks = []
+    for metric in train.METRICS:
+        # data drift: live values against training values
+        shift = abs(df[metric].tail(RECENT_HOURS).mean() - training[metric].mean())
+        checks.append((metric, "data", shift / (training[metric].std() + 1e-9), DATA_LIMIT))
+        # model drift: recent forecasts against what happened 24 hours later
+        saved = store.load_current(registry, metric)
+        pred = pd.Series(train.predict(saved, df, metric))
+        actual = df[metric].shift(-train.HORIZON)
+        error = (pred - actual).dropna().tail(RECENT_HOURS)
+        ratio = np.sqrt((error ** 2).mean()) / (store.usual_error(registry, metric) + 1e-9)
+        checks.append((metric, "model", ratio, MODEL_LIMIT))
+
+    events = [c for c in checks if c[2] > c[3]]
+    retrain = bool(events) and not retrained_recently()
+    action = "retraining started" if retrain else "team alerted"
+    for metric, kind, score, limit in events:
+        log("drift_log", {"time": now(), "metric": metric, "drift_type": kind,
+                          "score": round(float(score), 3), "threshold": limit,
+                          "action": action})
+    found = [f"{metric}: {kind} drift {score:.2f} (limit {limit})"
+             for metric, kind, score, limit in events]
+    return {"drift": found, "retrain": retrain}
+
+
 def alert_agent(state):
     hazards = [f"{text} ({metric} = {state['forecast'][metric]})"
                for metric, rule, text in RULES if rule(state["forecast"][metric])]
@@ -145,7 +200,7 @@ def report_agent(state):
     prompt = (f"Write a news-style weather report for Karachi, under 150 words, for "
               f"{local_time(state['forecast_time'])}. Forecast: {facts}. Alerts: {state['alert']} "
               "This is a model forecast, not an observation. Use only these facts. "
-              "Do not mention authorities, officials, quotes or events.")
+              "Do not mention authorities, officials, quotes, events, clouds or the sky.")
     fallback = f"Karachi forecast for {local_time(state['forecast_time'])}: {facts}. {state['alert']}"
     return {"report": ask_llm("weather_report", prompt, fallback)}
 
@@ -154,12 +209,28 @@ def build_graph():
     graph = StateGraph(State)
     graph.add_node("forecast_agent", forecast_agent)
     graph.add_node("alert_agent", alert_agent)
+    graph.add_node("drift_agent", drift_agent)
     graph.add_node("report_agent", report_agent)
     graph.add_edge(START, "forecast_agent")
     graph.add_edge("forecast_agent", "alert_agent")
-    graph.add_edge("alert_agent", "report_agent")
+    graph.add_edge("alert_agent", "drift_agent")
+    graph.add_edge("drift_agent", "report_agent")
     graph.add_edge("report_agent", END)
     return graph.compile()
+
+
+def upload_logs():
+    project = store.connect()
+    files = project.get_dataset_api()
+    for name in ["forecast_ledger", "agent_calls", "failures", "drift_log"]:
+        path = os.path.join("logs", f"{name}.csv")
+        if os.path.exists(path):
+            copy = os.path.join("logs", f"log_{name}.csv")
+            shutil.copyfile(path, copy)
+            files.upload(copy, "Resources", overwrite=True)
+    print("Saving the logs to the Feature Store, please wait...")
+    store.run_job(project, "agentweather_logs", os.path.join(HERE, "upload_logs.py"))
+    print("Logs saved.")
 
 
 if __name__ == "__main__":
@@ -169,3 +240,11 @@ if __name__ == "__main__":
         print(f"  {metric}: {value}")
     print(f"\nHAZARDS: {result['hazards'] or 'none'}\n\nALERT:\n{result['alert']}")
     print(f"\nWEATHER REPORT:\n{result['report']}")
+    print("\nDRIFT:")
+    for line in result["drift"] or ["no drift found"]:
+        print(f"  {line}")
+    if result["retrain"]:
+        print("\nTEAM ALERT: drift crossed the limit, starting an extra training run")
+        for script in ["train.py", "train_extra.py"]:
+            subprocess.run([sys.executable, os.path.join(TRAINING, script)], check=True)
+    upload_logs()

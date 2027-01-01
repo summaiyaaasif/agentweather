@@ -45,27 +45,32 @@ def connect():
     return project
 
 
-def run_export(project):
-    # the laptop cannot reach the query service, so a job inside Hopsworks reads the data
-    here = os.path.dirname(os.path.abspath(__file__))
-    project.get_dataset_api().upload(os.path.join(here, "export_features.py"),
-                                     "Resources", overwrite=True)
+def run_job(project, name, script):
+    """Upload a script and run it as a job inside Hopsworks."""
+    project.get_dataset_api().upload(script, "Resources", overwrite=True)
     jobs = project.get_job_api()
-    job = jobs.get_job(EXPORT_JOB)
+    job = jobs.get_job(name)
     if job is None:
         # copy the settings of the upload job, which already runs successfully
         config = dict(jobs.get_job(UPLOAD_JOB).config)
-        config["appPath"] = f"hdfs:///Projects/{server_folder()}/Resources/export_features.py"
-        config["appName"] = EXPORT_JOB
-        job = jobs.create_job(EXPORT_JOB, config)
-    print("Reading the Feature Store through a Hopsworks job, please wait...")
+        config["appPath"] = (f"hdfs:///Projects/{server_folder()}/Resources/"
+                             f"{os.path.basename(script)}")
+        config["appName"] = name
+        job = jobs.create_job(name, config)
     execution = job.run(await_termination=True)
     if not execution.success:
         for path in execution.download_logs():
             if path:
                 with open(path, encoding="utf-8", errors="replace") as log:
                     print("".join(log.readlines()[-25:]))
-        raise RuntimeError("The export job failed, see the log above")
+        raise RuntimeError(f"The job {name} failed, see the log above")
+
+
+def run_export(project):
+    # the laptop cannot reach the query service, so a job inside Hopsworks reads the data
+    here = os.path.dirname(os.path.abspath(__file__))
+    print("Reading the Feature Store through a Hopsworks job, please wait...")
+    run_job(project, EXPORT_JOB, os.path.join(here, "export_features.py"))
 
 
 def load_features(project):
@@ -89,6 +94,12 @@ def load_current(registry, metric):
     latest = max(versions, key=lambda m: m.version)
     latest._project_name = server_folder()
     return joblib.load(os.path.join(latest.download(), f"{metric}.joblib"))
+
+
+def usual_error(registry, metric):
+    # validation RMSE that was recorded when the current model was registered
+    latest = max(registry.get_models(PREFIX + metric), key=lambda m: m.version)
+    return float(latest.training_metrics["val_rmse"])
 
 
 def register(registry, metric, saved, val_rmse, test_rmse):
